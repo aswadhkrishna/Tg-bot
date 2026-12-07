@@ -281,7 +281,7 @@ class TdlibStreamCoordinator(
             val isActive = latest?.local?.isDownloadingActive == true
             val isCoveredByActiveRequest = isActive &&
                 session.activeRequestOffset >= 0L &&
-                position >= session.activeRequestOffset &&
+                frontier >= session.activeRequestOffset &&
                 frontier < session.activeRequestEnd &&
                 (session.activeRequestEnd - position) > triggerBytes
 

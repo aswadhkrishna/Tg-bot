@@ -62,11 +62,17 @@ class PlayerSupportTest {
             .setLabel("English SRT")
             .build()
 
-        val audioGroup = Tracks.Group(
-            TrackGroup("audio", audioEn, audioJa),
-            true,
-            intArrayOf(C.FORMAT_HANDLED, C.FORMAT_HANDLED),
-            booleanArrayOf(true, false),
+        val audioGroupEn = Tracks.Group(
+            TrackGroup("audioEn", audioEn),
+            false,
+            intArrayOf(C.FORMAT_HANDLED),
+            booleanArrayOf(true),
+        )
+        val audioGroupJa = Tracks.Group(
+            TrackGroup("audioJa", audioJa),
+            false,
+            intArrayOf(C.FORMAT_HANDLED),
+            booleanArrayOf(false),
         )
         val subGroup = Tracks.Group(
             TrackGroup("sub", subEn),
@@ -74,7 +80,7 @@ class PlayerSupportTest {
             intArrayOf(C.FORMAT_HANDLED),
             booleanArrayOf(false),
         )
-        val tracks = Tracks(listOf(audioGroup, subGroup))
+        val tracks = Tracks(listOf(audioGroupEn, audioGroupJa, subGroup))
 
         val extracted = TrackSelectionSupport.extractTracks(tracks)
         assertEquals(2, extracted.audioTracks.size)
@@ -90,8 +96,8 @@ class PlayerSupportTest {
             C.TRACK_TYPE_AUDIO,
             extracted.audioTracks[1],
         )
-        assertTrue(updatedAudioParams.overrides.containsKey(audioGroup.mediaTrackGroup))
-        assertEquals(listOf(1), updatedAudioParams.overrides[audioGroup.mediaTrackGroup]?.trackIndices)
+        assertTrue(updatedAudioParams.overrides.containsKey(audioGroupJa.mediaTrackGroup))
+        assertEquals(listOf(0), updatedAudioParams.overrides[audioGroupJa.mediaTrackGroup]?.trackIndices)
 
         // Select subtitle track, then disable subtitles
         val subEnabledParams = TrackSelectionSupport.applyTrackSelection(

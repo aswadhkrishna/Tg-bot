@@ -518,11 +518,14 @@ class DownloadController(
 
     private suspend fun startBackendDownload(task: DownloadTask): Result<Unit> {
         val result = if (task.chatId != 0L && task.messageId != 0L) {
-            backend.addFileToDownloads(task.fileId, task.chatId, task.messageId, PRIORITY_DOWNLOAD)
-                .recoverCatching {
-                    // Fallback to direct DownloadFile if message isn't in TDLib message cache.
-                    backend.downloadFileDirect(task.fileId, PRIORITY_DOWNLOAD).getOrThrow()
-                }
+            val primary = backend.addFileToDownloads(task.fileId, task.chatId, task.messageId, PRIORITY_DOWNLOAD)
+            val err = primary.exceptionOrNull()
+            if (primary.isFailure && err is TdException && err.code == 404) {
+                // Fallback to direct DownloadFile only if message isn't available in TDLib message cache.
+                backend.downloadFileDirect(task.fileId, PRIORITY_DOWNLOAD)
+            } else {
+                primary
+            }
         } else {
             backend.downloadFileDirect(task.fileId, PRIORITY_DOWNLOAD)
         }
