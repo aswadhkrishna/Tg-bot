@@ -7,22 +7,30 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.util.Log
 import com.adolfstreamx.app.data.AuthPhase
 import com.adolfstreamx.app.data.ChatSource
 import com.adolfstreamx.app.data.CredentialsStore
 import com.adolfstreamx.app.data.MediaFilter
 import com.adolfstreamx.app.data.MediaKind
+import com.adolfstreamx.app.data.NetworkMonitor
 import com.adolfstreamx.app.data.StreamItem
 import com.adolfstreamx.app.data.UploadTaskState
 import com.adolfstreamx.app.data.UserProfile
+import com.adolfstreamx.app.download.DownloadController
+import com.adolfstreamx.app.download.TdlibDownloadBackend
+import com.adolfstreamx.app.player.TdlibStreamBackend
 import io.github.tdlibandroid.ktx.TdClient
 import io.github.tdlibandroid.ktx.TdException
 import io.github.tdlibandroid.ktx.updatesOf
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -31,16 +39,21 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.drinkless.tdlib.TdApi
 import java.io.File
 import java.io.FileInputStream
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 class TdlibManager(
     private val appContext: Context,
     private val credentialsStore: CredentialsStore,
-) {
+    private val networkMonitor: NetworkMonitor,
+) : TdlibStreamBackend, TdlibDownloadBackend {
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val tdlibDir: File = File(appContext.filesDir, "tdlib")
     private val uploadsCacheDir: File = File(appContext.cacheDir, "uploads")
@@ -48,6 +61,15 @@ class TdlibManager(
     @Volatile
     private var client: TdClient? = null
     private var updatesJob: Job? = null
+    private var libraryLoadJob: Job? = null
+    private var thumbnailBatchJob: Job? = null
+    private val libraryGeneration = AtomicLong(0L)
+
+    @Volatile
+    private var isShuttingDown = false
+
+    @Volatile
+    private var downloadController: DownloadController? = null
 
     private val _authPhase = MutableStateFlow<AuthPhase>(
         if (credentialsStore.hasValidApiCredentials) AuthPhase.Initializing else AuthPhase.NeedsApiKeys
@@ -84,35 +106,100 @@ class TdlibManager(
     private val _cacheSizeBytes = MutableStateFlow(0L)
     val cacheSizeBytes: StateFlow<Long> = _cacheSizeBytes.asStateFlow()
 
+    private val _connectionLabel = MutableStateFlow("Connecting...")
+    val connectionLabel: StateFlow<String> = _connectionLabel.asStateFlow()
+
     private val _fileUpdates = MutableSharedFlow<TdApi.File>(
         extraBufferCapacity = 256,
-        onBufferOverflow = BufferOverflow.DROP_OLDEST
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
     )
-    val fileUpdates: SharedFlow<TdApi.File> = _fileUpdates.asSharedFlow()
+    override val fileUpdates: SharedFlow<TdApi.File> = _fileUpdates.asSharedFlow()
 
-    private val fullDownloadFileIds = ConcurrentHashMap.newKeySet<Int>()
+    override val isNetworkConnected: StateFlow<Boolean>
+        get() = networkMonitor.isOnline
+
+    override val isOnline: StateFlow<Boolean>
+        get() = networkMonitor.isOnline
+
     private val pendingUploadTempFiles = ConcurrentHashMap<Long, File>()
     private val pendingUploadFileIds = ConcurrentHashMap<Int, String>()
+
+    // Thumbnail concurrency control & deduplication
+    private val thumbnailSemaphore = Semaphore(MAX_CONCURRENT_THUMBNAILS)
+    private val requestedThumbnails = ConcurrentHashMap.newKeySet<Int>()
+    private val deduplicatedThumbnailRequests = AtomicLong(0L)
+
+    // Throttled library-item file state updates
+    private val pendingItemUpdates = ConcurrentHashMap<Int, TdApi.File>()
+    @Volatile private var itemFlushJob: Job? = null
 
     private var oldestMessageId: Long = 0L
     private var currentFilter: MediaFilter = MediaFilter.ALL
     private var currentQuery: String = ""
 
     init {
+        cleanupOrphanedUploadTempFiles()
+        observeNetworkChanges()
         if (credentialsStore.hasValidApiCredentials) {
             startClient()
         }
     }
 
+    fun attachDownloadController(controller: DownloadController) {
+        this.downloadController = controller
+    }
+
+    private fun cleanupOrphanedUploadTempFiles() {
+        scope.launch {
+            try {
+                if (!uploadsCacheDir.exists()) return@launch
+                val activePaths = pendingUploadTempFiles.values.map { it.absolutePath }.toSet()
+                uploadsCacheDir.listFiles()?.forEach { file ->
+                    if (file.isFile && file.absolutePath !in activePaths) {
+                        file.delete()
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed cleaning upload cache: ${e.message}")
+            }
+        }
+    }
+
+    private fun observeNetworkChanges() {
+        scope.launch {
+            var lastTypeName: String? = null
+            networkMonitor.tdNetworkType.collect { netType ->
+                val typeName = netType.javaClass.simpleName
+                if (typeName != lastTypeName) {
+                    lastTypeName = typeName
+                    val td = client
+                    if (td != null) {
+                        try {
+                            td.send(TdApi.SetNetworkType(netType))
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Log.w(TAG, "SetNetworkType failed: ${e.message}")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     @Synchronized
-    fun configureApiCredentials(apiId: Int, apiHash: String) {
-        credentialsStore.saveApiCredentials(apiId, apiHash)
+    fun configureApiCredentials(apiId: Int, apiHash: String): Result<Unit> {
+        val saved = credentialsStore.saveApiCredentials(apiId, apiHash)
+        if (saved.isFailure) {
+            return saved
+        }
         restartClient()
+        return Result.success(Unit)
     }
 
     @Synchronized
     fun startClient() {
-        if (client != null) return
+        if (isShuttingDown || client != null) return
         if (!credentialsStore.hasValidApiCredentials) {
             _authPhase.value = AuthPhase.NeedsApiKeys
             return
@@ -136,8 +223,40 @@ class TdlibManager(
                 }
             }
             launch {
+                newClient.updatesOf<TdApi.UpdateConnectionState>().collect { update ->
+                    _connectionLabel.value = when (update.state) {
+                        is TdApi.ConnectionStateWaitingForNetwork -> "Waiting for network"
+                        is TdApi.ConnectionStateConnectingToProxy -> "Connecting to proxy..."
+                        is TdApi.ConnectionStateConnecting -> "Connecting..."
+                        is TdApi.ConnectionStateUpdating -> "Updating..."
+                        is TdApi.ConnectionStateReady -> "Connected"
+                        else -> "Connecting..."
+                    }
+                }
+            }
+            launch {
                 newClient.updatesOf<TdApi.UpdateFile>().collect { update ->
                     handleFileUpdate(update.file)
+                }
+            }
+            launch {
+                newClient.updatesOf<TdApi.UpdateFileDownload>().collect { update ->
+                    downloadController?.onTdlibDownloadStatusChanged(
+                        fileId = update.fileId,
+                        completeDate = update.completeDate,
+                        isPaused = update.isPaused,
+                    )
+                }
+            }
+            launch {
+                newClient.updatesOf<TdApi.UpdateFileAddedToDownloads>().collect { update ->
+                    parseMessageToStreamItem(update.fileDownload.message)?.let {
+                        downloadController?.onTdlibDownloadStatusChanged(
+                            fileId = update.fileDownload.fileId,
+                            completeDate = update.fileDownload.completeDate,
+                            isPaused = update.fileDownload.isPaused,
+                        )
+                    }
                 }
             }
             launch {
@@ -183,14 +302,19 @@ class TdlibManager(
                         current?.copy(
                             status = "Upload failed",
                             isActive = false,
-                            error = update.error.message
+                            error = update.error.message,
                         )
                     }
                 }
             }
             launch {
                 newClient.errors.collect { err ->
-                    _authPhase.value = AuthPhase.Error(err.message ?: "TDLib initialization failed")
+                    Log.e(TAG, "TDLib client error: ${err.message}")
+                    if (_authPhase.value != AuthPhase.Ready) {
+                        _authPhase.value = AuthPhase.Error(err.message ?: "TDLib initialization failed")
+                    } else {
+                        _libraryError.value = err.message ?: "Telegram background error"
+                    }
                 }
             }
         }
@@ -199,10 +323,16 @@ class TdlibManager(
         scope.launch {
             try {
                 newClient.awaitInit()
+                runCatching {
+                    newClient.send(TdApi.SetNetworkType(networkMonitor.tdNetworkType.value))
+                }
                 val currentAuth = newClient.send(TdApi.GetAuthorizationState())
                 handleAuthState(currentAuth)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 if (client === newClient) {
+                    Log.e(TAG, "TDLib init failed: ${e.message}")
                     _authPhase.value = AuthPhase.Error(e.message ?: "Failed to initialize TDLib")
                 }
             }
@@ -215,7 +345,9 @@ class TdlibManager(
         updatesJob = null
         client?.close()
         client = null
-        startClient()
+        if (!isShuttingDown) {
+            startClient()
+        }
     }
 
     private suspend fun handleAuthState(state: TdApi.AuthorizationState) {
@@ -252,10 +384,12 @@ class TdlibManager(
                 _userProfile.value = null
                 _items.value = emptyList()
                 _chatSources.value = emptyList()
-                if (credentialsStore.hasValidApiCredentials) {
-                    startClient()
-                } else {
-                    _authPhase.value = AuthPhase.NeedsApiKeys
+                if (!isShuttingDown) {
+                    if (credentialsStore.hasValidApiCredentials) {
+                        startClient()
+                    } else {
+                        _authPhase.value = AuthPhase.NeedsApiKeys
+                    }
                 }
             }
         }
@@ -267,7 +401,7 @@ class TdlibManager(
             val me = td.send(TdApi.GetMe())
             val fullName = listOfNotNull(
                 me.firstName.takeIf { it.isNotBlank() },
-                me.lastName.takeIf { it.isNotBlank() }
+                me.lastName.takeIf { it.isNotBlank() },
             ).joinToString(" ").ifBlank { "Telegram User" }
 
             val username = me.usernames?.editableUsername?.takeIf { it.isNotBlank() }
@@ -293,7 +427,11 @@ class TdlibManager(
             loadChatSourcesInternal(me.id)
             refreshLibrary(currentFilter, currentQuery)
             refreshCacheSize()
+            downloadController?.onTdlibReady()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
+            Log.e(TAG, "Failed in onAuthorized: ${e.message}")
             _libraryError.value = e.message ?: "Failed to load Telegram account"
         }
     }
@@ -314,7 +452,10 @@ class TdlibManager(
                     isSavedMessages = true,
                 )
             )
-        } catch (_: Exception) {
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "CreatePrivateChat failed: ${e.message}")
         }
 
         try {
@@ -329,13 +470,17 @@ class TdlibManager(
                     )
                 )
             }
-        } catch (_: Exception) {
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.d(TAG, "AdolfFTLbot lookup skipped: ${e.message}")
         }
 
         try {
             try {
                 td.send(TdApi.LoadChats(TdApi.ChatListMain(), 40))
             } catch (_: TdException) {
+                // LoadChats throws 404 when all chats are already loaded.
             }
             val chats = td.send(TdApi.GetChats(TdApi.ChatListMain(), 40))
             for (chatId in chats.chatIds) {
@@ -364,10 +509,16 @@ class TdlibManager(
                             isBot = isBot,
                         )
                     )
-                } catch (_: Exception) {
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Skipping chatId=$chatId: ${e.message}")
                 }
             }
-        } catch (_: Exception) {
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "GetChats failed: ${e.message}")
         }
 
         _chatSources.value = sources
@@ -393,6 +544,8 @@ class TdlibManager(
         try {
             val formatted = phone.trim().let { if (it.startsWith("+")) it else "+$it" }
             td.send(TdApi.SetAuthenticationPhoneNumber(formatted, null))
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             _authPhase.value = AuthPhase.Error(e.message ?: "Invalid phone number")
         }
@@ -402,6 +555,8 @@ class TdlibManager(
         val td = client ?: return@launch
         try {
             td.send(TdApi.CheckAuthenticationCode(code.trim()))
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             _authPhase.value = AuthPhase.Error(e.message ?: "Invalid verification code")
         }
@@ -411,6 +566,8 @@ class TdlibManager(
         val td = client ?: return@launch
         try {
             td.send(TdApi.CheckAuthenticationPassword(password))
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             _authPhase.value = AuthPhase.Error(e.message ?: "Incorrect 2FA password")
         }
@@ -426,7 +583,10 @@ class TdlibManager(
             try {
                 val state = td.send(TdApi.GetAuthorizationState())
                 handleAuthState(state)
-            } catch (_: Exception) {
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "retryAuthFromError restarting client: ${e.message}")
                 restartClient()
             }
         }
@@ -439,7 +599,10 @@ class TdlibManager(
                 _activeChatId.value = 0L
                 _activeChatTitle.value = "Saved Messages"
                 client?.send(TdApi.LogOut())
-            } catch (_: Exception) {
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Logout error: ${e.message}")
                 restartClient()
             }
         }
@@ -450,6 +613,9 @@ class TdlibManager(
         currentQuery = query
         oldestMessageId = 0L
         _hasMoreItems.value = true
+        libraryLoadJob?.cancel()
+        thumbnailBatchJob?.cancel()
+        requestedThumbnails.clear()
         loadLibraryPage(reset = true)
     }
 
@@ -463,7 +629,8 @@ class TdlibManager(
         val td = client ?: return
         if (chatId == 0L) return
 
-        scope.launch {
+        val gen = libraryGeneration.incrementAndGet()
+        libraryLoadJob = scope.launch {
             _isLoadingLibrary.value = true
             _libraryError.value = null
             try {
@@ -472,9 +639,9 @@ class TdlibManager(
                 var cursorId = fromId
                 var pagesScanned = 0
 
-                // When showing ALL without query, scan up to 3 pages of chat history to gather media items.
                 val maxScans = if (currentFilter == MediaFilter.ALL && currentQuery.isBlank()) 3 else 1
                 while (pagesScanned < maxScans) {
+                    if (libraryGeneration.get() != gen) return@launch
                     pagesScanned++
                     val messages: Array<TdApi.Message>
                     val nextFromId: Long?
@@ -501,7 +668,7 @@ class TdlibManager(
                                 cursorId,
                                 0,
                                 50,
-                                searchFilter
+                                searchFilter,
                             )
                         )
                         messages = found.messages
@@ -509,46 +676,89 @@ class TdlibManager(
                     }
 
                     if (messages.isEmpty()) {
-                        _hasMoreItems.value = false
+                        if (libraryGeneration.get() == gen) {
+                            _hasMoreItems.value = false
+                        }
                         break
                     }
 
                     for (msg in messages) {
                         parseMessageToStreamItem(msg)?.let { item ->
                             collected.add(item)
-                            if (item.thumbnailFileId != null && item.thumbnailPath == null) {
-                                launch {
-                                    try {
-                                        td.send(TdApi.DownloadFile(item.thumbnailFileId, 4, 0L, 0L, false))
-                                    } catch (_: Exception) {
-                                    }
-                                }
-                            }
                         }
                     }
 
                     if (nextFromId == null || nextFromId == cursorId) {
-                        _hasMoreItems.value = false
+                        if (libraryGeneration.get() == gen) {
+                            _hasMoreItems.value = false
+                        }
                         break
                     }
                     cursorId = nextFromId
-                    oldestMessageId = cursorId
+                    if (libraryGeneration.get() == gen) {
+                        oldestMessageId = cursorId
+                    }
                     if (collected.size >= 20) break
+                }
+
+                if (libraryGeneration.get() != gen || _activeChatId.value != chatId) {
+                    return@launch
                 }
 
                 _items.update { existing ->
                     if (reset) collected.distinctBy { it.messageId }
                     else (existing + collected).distinctBy { it.messageId }
                 }
+
+                scheduleThumbnailsBounded(td, collected, gen)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                _libraryError.value = e.message ?: "Could not fetch Telegram media"
+                if (libraryGeneration.get() == gen) {
+                    Log.w(TAG, "Library load failed: ${e.message}")
+                    _libraryError.value = e.message ?: "Could not fetch Telegram media"
+                }
             } finally {
-                _isLoadingLibrary.value = false
+                if (libraryGeneration.get() == gen) {
+                    _isLoadingLibrary.value = false
+                }
             }
         }
     }
 
-    private fun parseMessageToStreamItem(message: TdApi.Message): StreamItem? {
+    private fun scheduleThumbnailsBounded(td: TdClient, items: List<StreamItem>, gen: Long) {
+        val thumbIds = items
+            .mapNotNull { item ->
+                if (item.thumbnailPath == null) item.thumbnailFileId else null
+            }
+            .distinct()
+        if (thumbIds.isEmpty()) return
+
+        thumbnailBatchJob = scope.launch {
+            for (thumbId in thumbIds) {
+                if (libraryGeneration.get() != gen) break
+                if (!requestedThumbnails.add(thumbId)) {
+                    deduplicatedThumbnailRequests.incrementAndGet()
+                    continue
+                }
+                launch {
+                    thumbnailSemaphore.withPermit {
+                        if (libraryGeneration.get() != gen) return@withPermit
+                        try {
+                            td.send(TdApi.DownloadFile(thumbId, 4, 0L, 0L, false))
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            requestedThumbnails.remove(thumbId)
+                            Log.d(TAG, "Thumbnail download skipped id=$thumbId: ${e.message}")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    override fun parseMessageToStreamItem(message: TdApi.Message): StreamItem? {
         val dateSec = message.date.toLong()
         return when (val content = message.content) {
             is TdApi.MessageVideo -> {
@@ -622,7 +832,7 @@ class TdlibManager(
                 val rawName = audio.fileName.ifBlank { "audio_${message.id}.mp3" }
                 val title = listOfNotNull(
                     audio.performer.takeIf { it.isNotBlank() },
-                    audio.title.takeIf { it.isNotBlank() }
+                    audio.title.takeIf { it.isNotBlank() },
                 ).joinToString(" — ").ifBlank { rawName }
                 StreamItem(
                     messageId = message.id,
@@ -682,10 +892,7 @@ class TdlibManager(
 
     private fun handleFileUpdate(file: TdApi.File) {
         _fileUpdates.tryEmit(file)
-
-        if (file.local.isDownloadingCompleted) {
-            fullDownloadFileIds.remove(file.id)
-        }
+        downloadController?.onFileUpdate(file)
 
         val uploadName = pendingUploadFileIds[file.id]
         if (uploadName != null) {
@@ -699,23 +906,46 @@ class TdlibManager(
             )
         }
 
+        // Batch non-terminal _items updates to prevent unnecessary recompositions on high-speed downloads.
+        pendingItemUpdates[file.id] = file
+        if (file.local.isDownloadingCompleted) {
+            flushPendingItemUpdates()
+        } else if (itemFlushJob?.isActive != true) {
+            itemFlushJob = scope.launch {
+                delay(250L)
+                flushPendingItemUpdates()
+            }
+        }
+    }
+
+    private fun flushPendingItemUpdates() {
+        if (pendingItemUpdates.isEmpty()) return
+        val snapshot = HashMap<Int, TdApi.File>()
+        val keys = pendingItemUpdates.keys.toList()
+        for (k in keys) {
+            pendingItemUpdates.remove(k)?.let { snapshot[k] = it }
+        }
+        if (snapshot.isEmpty()) return
+
         _items.update { current ->
             var changed = false
             val updated = current.map { item ->
+                val f = snapshot[item.fileId]
+                val thumb = item.thumbnailFileId?.let { snapshot[it] }
                 when {
-                    item.fileId == file.id -> {
+                    f != null -> {
                         changed = true
                         item.copy(
-                            localPath = file.local.path.takeIf { it.isNotBlank() } ?: item.localPath,
-                            downloadedBytes = file.local.downloadedSize,
-                            isDownloading = file.local.isDownloadingActive,
-                            isCompleted = file.local.isDownloadingCompleted,
-                            sizeBytes = maxOf(item.sizeBytes, maxOf(file.size, file.expectedSize)),
+                            localPath = f.local.path.takeIf { it.isNotBlank() } ?: item.localPath,
+                            downloadedBytes = f.local.downloadedSize,
+                            isDownloading = f.local.isDownloadingActive,
+                            isCompleted = f.local.isDownloadingCompleted,
+                            sizeBytes = maxOf(item.sizeBytes, maxOf(f.size, f.expectedSize)),
                         )
                     }
-                    item.thumbnailFileId == file.id && file.local.isDownloadingCompleted -> {
+                    thumb != null && thumb.local.isDownloadingCompleted -> {
                         changed = true
-                        item.copy(thumbnailPath = file.local.path.takeIf { it.isNotBlank() })
+                        item.copy(thumbnailPath = thumb.local.path.takeIf { it.isNotBlank() })
                     }
                     else -> item
                 }
@@ -769,10 +999,10 @@ class TdlibManager(
                             TdApi.InputDocument(
                                 TdApi.InputFileLocal(tempFile.absolutePath),
                                 null,
-                                false
+                                false,
                             ),
-                            TdApi.FormattedText("Uploaded via Adolf-StreamX", emptyArray())
-                        )
+                            TdApi.FormattedText("Uploaded via Adolf-StreamX", emptyArray()),
+                        ),
                     )
                 )
                 pendingUploadTempFiles[sentMsg.id] = tempFile
@@ -780,6 +1010,9 @@ class TdlibManager(
                 if (docFileId != null) {
                     pendingUploadFileIds[docFileId] = fileName
                 }
+            } catch (e: CancellationException) {
+                tempFile?.delete()
+                throw e
             } catch (e: Exception) {
                 tempFile?.delete()
                 _uploadState.value = UploadTaskState(
@@ -788,7 +1021,7 @@ class TdlibManager(
                     uploadedBytes = 0L,
                     status = "Upload failed",
                     isActive = false,
-                    error = e.message ?: "Failed to upload file"
+                    error = e.message ?: "Failed to upload file",
                 )
             }
         }
@@ -800,107 +1033,204 @@ class TdlibManager(
         }
     }
 
-    fun startFullDownload(item: StreamItem) {
-        val td = client ?: return
-        fullDownloadFileIds.add(item.fileId)
-        scope.launch {
-            try {
-                val updated = td.send(TdApi.DownloadFile(item.fileId, 16, 0L, 0L, false))
-                handleFileUpdate(updated)
-            } catch (_: Exception) {
-            }
+    override suspend fun addFileToDownloads(
+        fileId: Int,
+        chatId: Long,
+        messageId: Long,
+        priority: Int,
+    ): Result<TdApi.File> {
+        val td = client ?: return Result.failure(IllegalStateException("Telegram client not initialized"))
+        return try {
+            val file = td.send(TdApi.AddFileToDownloads(fileId, chatId, messageId, priority))
+            handleFileUpdate(file)
+            Result.success(file)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "AddFileToDownloads failed id=$fileId: ${e.message}")
+            Result.failure(e)
         }
     }
 
-    fun pauseDownload(fileId: Int) {
-        val td = client ?: return
-        fullDownloadFileIds.remove(fileId)
-        scope.launch {
-            try {
-                td.send(TdApi.CancelDownloadFile(fileId, false))
-                val latest = td.send(TdApi.GetFile(fileId))
-                handleFileUpdate(latest)
-            } catch (_: Exception) {
-            }
+    override suspend fun downloadFileDirect(fileId: Int, priority: Int): Result<TdApi.File> {
+        val td = client ?: return Result.failure(IllegalStateException("Telegram client not initialized"))
+        return try {
+            val file = td.send(TdApi.DownloadFile(fileId, priority, 0L, 0L, false))
+            handleFileUpdate(file)
+            Result.success(file)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "DownloadFile failed id=$fileId: ${e.message}")
+            Result.failure(e)
         }
     }
 
-    fun deleteLocalFile(fileId: Int) {
-        val td = client ?: return
-        fullDownloadFileIds.remove(fileId)
-        scope.launch {
-            try {
-                td.send(TdApi.DeleteFile(fileId))
-                val latest = td.send(TdApi.GetFile(fileId))
-                handleFileUpdate(latest)
-                refreshCacheSize()
-            } catch (_: Exception) {
-            }
+    override suspend fun toggleDownloadPaused(fileId: Int, isPaused: Boolean): Result<Unit> {
+        val td = client ?: return Result.failure(IllegalStateException("Telegram client not initialized"))
+        return try {
+            td.send(TdApi.ToggleDownloadIsPaused(fileId, isPaused))
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "ToggleDownloadIsPaused($isPaused) failed id=$fileId: ${e.message}")
+            Result.failure(e)
         }
     }
 
-    fun deleteRemoteMessage(item: StreamItem) {
-        val td = client ?: return
+    override suspend fun removeFileFromDownloads(fileId: Int, deleteFromCache: Boolean): Result<Unit> {
+        val td = client ?: return Result.failure(IllegalStateException("Telegram client not initialized"))
+        return try {
+            td.send(TdApi.RemoveFileFromDownloads(fileId, deleteFromCache))
+            getFile(fileId)?.let { handleFileUpdate(it) }
+            refreshCacheSize()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "RemoveFileFromDownloads failed id=$fileId: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    override suspend fun cancelDownloadFile(fileId: Int): Result<Unit> {
+        val td = client ?: return Result.failure(IllegalStateException("Telegram client not initialized"))
+        return try {
+            td.send(TdApi.CancelDownloadFile(fileId, false))
+            getFile(fileId)?.let { handleFileUpdate(it) }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "CancelDownloadFile failed id=$fileId: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    override suspend fun deleteFile(fileId: Int): Result<Unit> {
+        val td = client ?: return Result.failure(IllegalStateException("Telegram client not initialized"))
+        return try {
+            td.send(TdApi.DeleteFile(fileId))
+            getFile(fileId)?.let { handleFileUpdate(it) }
+            refreshCacheSize()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "DeleteFile failed id=$fileId: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    override suspend fun searchFileDownloads(
+        onlyActive: Boolean,
+        onlyCompleted: Boolean,
+        limit: Int,
+    ): List<TdApi.FileDownload> {
+        val td = client ?: return emptyList()
+        return try {
+            val found = td.send(TdApi.SearchFileDownloads("", onlyActive, onlyCompleted, "", limit))
+            found.files.toList()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "SearchFileDownloads failed: ${e.message}")
+            emptyList()
+        }
+    }
+
+    fun deleteRemoteMessage(item: StreamItem, onResult: (Result<Unit>) -> Unit = {}) {
+        val td = client ?: run {
+            onResult(Result.failure(IllegalStateException("Telegram client not initialized")))
+            return
+        }
         scope.launch {
             try {
                 td.send(TdApi.DeleteMessages(item.chatId, longArrayOf(item.messageId), true))
                 _items.update { list -> list.filterNot { it.messageId == item.messageId } }
+                onResult(Result.success(Unit))
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
+                Log.w(TAG, "DeleteMessages failed: ${e.message}")
                 _libraryError.value = e.message ?: "Failed to delete message"
+                onResult(Result.failure(e))
             }
         }
     }
 
-    suspend fun requestStreamChunk(fileId: Int, offset: Long, limit: Long): TdApi.File? {
-        val td = client ?: return null
+    override suspend fun requestStreamChunk(fileId: Int, offset: Long, limit: Long): Result<TdApi.File> {
+        val td = client ?: return Result.failure(IllegalStateException("Telegram client not initialized"))
         return try {
-            td.send(TdApi.DownloadFile(fileId, 32, offset, limit, false))
-        } catch (_: Exception) {
-            null
+            val file = td.send(TdApi.DownloadFile(fileId, 32, offset, limit, false))
+            Result.success(file)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "requestStreamChunk failed id=$fileId offset=$offset: ${e.message}")
+            Result.failure(e)
         }
     }
 
-    suspend fun getFile(fileId: Int): TdApi.File? {
+    override suspend fun getFile(fileId: Int): TdApi.File? {
         val td = client ?: return null
         return try {
             td.send(TdApi.GetFile(fileId))
-        } catch (_: Exception) {
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "GetFile failed id=$fileId: ${e.message}")
             null
         }
     }
 
-    suspend fun getDownloadedPrefixSize(fileId: Int, offset: Long): Long {
+    override suspend fun getDownloadedPrefixSize(fileId: Int, offset: Long): Long {
         val td = client ?: return 0L
         return try {
             td.send(TdApi.GetFileDownloadedPrefixSize(fileId, offset)).size
-        } catch (_: Exception) {
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "GetFileDownloadedPrefixSize failed id=$fileId offset=$offset: ${e.message}")
             0L
         }
     }
 
-    fun cancelStreamDownloadIfNeeded(fileId: Int) {
-        if (fullDownloadFileIds.contains(fileId)) return
+    override fun cancelStreamDownloadIfNeeded(fileId: Int) {
+        if (isFullDownloadActive(fileId)) return
         val td = client ?: return
         scope.launch {
             try {
                 td.send(TdApi.CancelDownloadFile(fileId, false))
-            } catch (_: Exception) {
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.d(TAG, "cancelStreamDownloadIfNeeded id=$fileId: ${e.message}")
             }
         }
     }
 
-    fun isFullDownloadActive(fileId: Int): Boolean = fullDownloadFileIds.contains(fileId)
+    override fun isFullDownloadActive(fileId: Int): Boolean {
+        return downloadController?.isDownloadTrackedActive(fileId) == true
+    }
 
-    suspend fun exportToPublicDownloads(item: StreamItem): Result<String> = withContext(Dispatchers.IO) {
+    fun getDeduplicatedThumbnailCount(): Long = deduplicatedThumbnailRequests.get()
+
+    suspend fun exportToPublicDownloads(
+        localPath: String?,
+        fileName: String,
+        mimeType: String,
+    ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
-            val sourcePath = item.localPath ?: error("File is not downloaded yet")
+            val sourcePath = localPath ?: error("File is not downloaded yet")
             val source = File(sourcePath)
             if (!source.exists()) error("Cached file not found on disk")
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val values = ContentValues().apply {
-                    put(MediaStore.Downloads.DISPLAY_NAME, item.fileName)
-                    put(MediaStore.Downloads.MIME_TYPE, item.mimeType)
+                    put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                    put(MediaStore.Downloads.MIME_TYPE, mimeType)
                     put(MediaStore.Downloads.IS_PENDING, 1)
                 }
                 val resolver = appContext.contentResolver
@@ -919,13 +1249,27 @@ class TdlibManager(
                     resolver.delete(uri, null, null)
                     throw e
                 }
-                "Saved to Downloads/${item.fileName}"
+                "Saved to Downloads/$fileName"
             } else {
                 @Suppress("DEPRECATION")
                 val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
                 downloadsDir.mkdirs()
-                val target = File(downloadsDir, item.fileName)
-                source.copyTo(target, overwrite = true)
+                val target = File(downloadsDir, fileName)
+                val tempTarget = File(downloadsDir, "$fileName.part")
+                try {
+                    FileInputStream(source).use { input ->
+                        tempTarget.outputStream().use { out ->
+                            input.copyTo(out, bufferSize = 256 * 1024)
+                        }
+                    }
+                    if (!tempTarget.renameTo(target)) {
+                        tempTarget.copyTo(target, overwrite = true)
+                        tempTarget.delete()
+                    }
+                } catch (e: Exception) {
+                    tempTarget.delete()
+                    throw e
+                }
                 "Saved to ${target.absolutePath}"
             }
         }
@@ -948,10 +1292,13 @@ class TdlibManager(
             val td = client
             if (td != null) {
                 _items.value.forEach { item ->
-                    if (!fullDownloadFileIds.contains(item.fileId)) {
+                    if (!isFullDownloadActive(item.fileId)) {
                         try {
                             td.send(TdApi.DeleteFile(item.fileId))
-                        } catch (_: Exception) {
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Log.d(TAG, "clearStreamCache skip id=${item.fileId}: ${e.message}")
                         }
                     }
                 }
@@ -999,8 +1346,18 @@ class TdlibManager(
     }
 
     fun shutdown() {
+        isShuttingDown = true
+        libraryLoadJob?.cancel()
+        thumbnailBatchJob?.cancel()
+        itemFlushJob?.cancel()
         updatesJob?.cancel()
         client?.close()
         client = null
+        scope.cancel()
+    }
+
+    companion object {
+        private const val TAG = "TdlibManager"
+        private const val MAX_CONCURRENT_THUMBNAILS = 4
     }
 }

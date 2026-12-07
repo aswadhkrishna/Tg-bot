@@ -2,6 +2,11 @@ name: Build Adolf-StreamX Android APK
 
 on:
   push:
+    branches: [ main, 'fix/**' ]
+    paths:
+      - 'AdolfStreamX-Android/**'
+      - '.github/workflows/android-apk.yml'
+  pull_request:
     branches: [ main ]
     paths:
       - 'AdolfStreamX-Android/**'
@@ -25,12 +30,19 @@ jobs:
         with:
           gradle-version: '9.9.3'
 
-      - name: Build Debug APK
+      - name: Run Unit Tests & Build Debug APK
         working-directory: AdolfStreamX-Android
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
-        run: gradle assembleDebug --no-daemon --stacktrace
+        run: gradle testDebugUnitTest assembleDebug --no-daemon --stacktrace
+
+      - name: Upload Test Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: adolf-streamx-test-reports
+          path: AdolfStreamX-Android/app/build/reports/tests/testDebugUnitTest/
 
       - name: Upload APK
         uses: actions/upload-artifact@v4

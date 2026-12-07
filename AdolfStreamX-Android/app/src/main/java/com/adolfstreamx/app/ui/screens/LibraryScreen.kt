@@ -87,6 +87,9 @@ import com.adolfstreamx.app.data.MediaFilter
 import com.adolfstreamx.app.data.MediaKind
 import com.adolfstreamx.app.data.StreamItem
 import com.adolfstreamx.app.data.UploadTaskState
+import com.adolfstreamx.app.download.DownloadFormatters
+import com.adolfstreamx.app.download.DownloadStatus
+import com.adolfstreamx.app.download.DownloadTask
 import com.adolfstreamx.app.ui.formatBytes
 import com.adolfstreamx.app.ui.formatDuration
 import com.adolfstreamx.app.ui.formatEpochDate
@@ -100,6 +103,7 @@ fun LibraryScreen(
     activeChatTitle: String,
     chatSources: List<ChatSource>,
     items: List<StreamItem>,
+    downloadTasks: List<DownloadTask>,
     selectedFilter: MediaFilter,
     searchQuery: String,
     isLoading: Boolean,
@@ -125,6 +129,7 @@ fun LibraryScreen(
 ) {
     var showSourceSheet by remember { mutableStateOf(false) }
     var selectedDetailItem by remember { mutableStateOf<StreamItem?>(null) }
+    val taskByFileId = remember(downloadTasks) { downloadTasks.associateBy { it.fileId } }
 
     val filePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -429,15 +434,19 @@ fun LibraryScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         items(items, key = { it.messageId }) { item ->
+                            val task = taskByFileId[item.fileId]
                             MediaItemCard(
                                 item = item,
+                                task = task,
                                 onPrimaryClick = {
                                     if (item.isPlayableMedia) onPlayItem(item)
                                     else selectedDetailItem = item
                                 },
                                 onDownloadClick = {
-                                    if (item.isDownloading) onPauseDownload(item.fileId)
-                                    else if (item.isCompleted) selectedDetailItem = item
+                                    val isActivelyDownloading = task?.isActive == true || item.isDownloading
+                                    val isDone = task?.status == DownloadStatus.COMPLETED || item.isCompleted
+                                    if (isActivelyDownloading) onPauseDownload(item.fileId)
+                                    else if (isDone) selectedDetailItem = item
                                     else onStartDownload(item)
                                 },
                                 onMoreClick = { selectedDetailItem = item },
@@ -748,10 +757,14 @@ private fun UploadProgressBanner(
 @Composable
 private fun MediaItemCard(
     item: StreamItem,
+    task: DownloadTask?,
     onPrimaryClick: () -> Unit,
     onDownloadClick: () -> Unit,
     onMoreClick: () -> Unit,
 ) {
+    val isCompleted = task?.status == DownloadStatus.COMPLETED || item.isCompleted
+    val isActiveDownload = task?.isActive == true || item.isDownloading
+    val progress = task?.progressFraction ?: item.progressFraction
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = StreamXColors.CardSurface,
@@ -832,12 +845,21 @@ private fun MediaItemCard(
                         overflow = TextOverflow.Ellipsis,
                     )
 
-                    if (item.isCompleted) {
+                    if (isCompleted) {
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
                             text = "Offline Ready",
                             style = MaterialTheme.typography.labelSmall,
                             color = StreamXColors.NeonEmerald,
+                        )
+                    } else if (task != null && task.isActive) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "${DownloadFormatters.formatPercent(task)} • ${DownloadFormatters.formatSpeed(task)} • ETA ${DownloadFormatters.formatEta(task)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = StreamXColors.MintGlow,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
@@ -845,12 +867,12 @@ private fun MediaItemCard(
                 IconButton(onClick = onDownloadClick) {
                     Icon(
                         imageVector = when {
-                            item.isDownloading -> Icons.Rounded.Pause
-                            item.isCompleted -> Icons.Rounded.CheckCircle
+                            isActiveDownload -> Icons.Rounded.Pause
+                            isCompleted -> Icons.Rounded.CheckCircle
                             else -> Icons.Rounded.Download
                         },
                         contentDescription = "Download",
-                        tint = if (item.isCompleted || item.isDownloading) {
+                        tint = if (isCompleted || isActiveDownload) {
                             StreamXColors.NeonEmerald
                         } else {
                             StreamXColors.TextSecondary
@@ -867,10 +889,10 @@ private fun MediaItemCard(
                 }
             }
 
-            if (item.isDownloading) {
+            if (isActiveDownload) {
                 Spacer(modifier = Modifier.height(8.dp))
                 LinearProgressIndicator(
-                    progress = { item.progressFraction },
+                    progress = { progress },
                     color = StreamXColors.NeonEmerald,
                     trackColor = StreamXColors.ObsidianSurface,
                     modifier = Modifier

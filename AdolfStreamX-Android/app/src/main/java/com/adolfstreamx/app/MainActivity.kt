@@ -1,9 +1,12 @@
 package com.adolfstreamx.app
 
 import android.Manifest
+import android.app.PictureInPictureParams
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
+import android.util.Rational
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -47,10 +50,13 @@ import com.adolfstreamx.app.ui.screens.PlayerScreen
 import com.adolfstreamx.app.ui.screens.SettingsScreen
 import com.adolfstreamx.app.ui.theme.AdolfStreamXTheme
 import com.adolfstreamx.app.ui.theme.StreamXColors
+import kotlinx.coroutines.flow.MutableStateFlow
 
 class MainActivity : ComponentActivity() {
 
     private val viewModel: MainViewModel by viewModels()
+    private val isInPipModeFlow = MutableStateFlow(false)
+    private var hasActiveVideoScreen = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -61,22 +67,64 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             AdolfStreamXTheme {
-                AdolfStreamXRoot(viewModel = viewModel)
+                val isInPipMode by isInPipModeFlow.collectAsStateWithLifecycle()
+                AdolfStreamXRoot(
+                    viewModel = viewModel,
+                    isInPipMode = isInPipMode,
+                    onEnterPip = ::enterPictureInPictureIfSupported,
+                    onPlayerScreenActiveChanged = { hasActiveVideoScreen = it },
+                )
             }
+        }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (hasActiveVideoScreen && viewModel.playerSessionHost.isPlaying.value) {
+            enterPictureInPictureIfSupported()
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration,
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        isInPipModeFlow.value = isInPictureInPictureMode
+    }
+
+    private fun enterPictureInPictureIfSupported() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) return
+        val (w, h) = viewModel.playerSessionHost.videoSize.value
+        val aspect = if (w > 0 && h > 0) Rational(w, h) else Rational(16, 9)
+        runCatching {
+            enterPictureInPictureMode(
+                PictureInPictureParams.Builder()
+                    .setAspectRatio(aspect)
+                    .build()
+            )
         }
     }
 }
 
 @Composable
-private fun AdolfStreamXRoot(viewModel: MainViewModel) {
+private fun AdolfStreamXRoot(
+    viewModel: MainViewModel,
+    isInPipMode: Boolean,
+    onEnterPip: () -> Unit,
+    onPlayerScreenActiveChanged: (Boolean) -> Unit,
+) {
     val authPhase by viewModel.authPhase.collectAsStateWithLifecycle()
     val isOnline by viewModel.isOnline.collectAsStateWithLifecycle()
+    val secureStorageState by viewModel.secureStorageState.collectAsStateWithLifecycle()
     val userProfile by viewModel.userProfile.collectAsStateWithLifecycle()
     val chatSources by viewModel.chatSources.collectAsStateWithLifecycle()
     val activeChatId by viewModel.activeChatId.collectAsStateWithLifecycle()
     val activeChatTitle by viewModel.activeChatTitle.collectAsStateWithLifecycle()
     val items by viewModel.items.collectAsStateWithLifecycle()
-    val downloads by viewModel.downloadItems.collectAsStateWithLifecycle()
+    val downloadTasks by viewModel.downloadTasks.collectAsStateWithLifecycle()
     val selectedFilter by viewModel.selectedFilter.collectAsStateWithLifecycle()
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val isLoading by viewModel.isLoadingLibrary.collectAsStateWithLifecycle()
@@ -113,6 +161,7 @@ private fun AdolfStreamXRoot(viewModel: MainViewModel) {
     }
 
     if (authPhase != AuthPhase.Ready) {
+        onPlayerScreenActiveChanged(false)
         Scaffold(
             containerColor = StreamXColors.VoidBlack,
             snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -125,6 +174,8 @@ private fun AdolfStreamXRoot(viewModel: MainViewModel) {
                 AuthScreen(
                     authPhase = authPhase,
                     isOnline = isOnline,
+                    secureStorageState = secureStorageState,
+                    onRecoverSecureStorage = viewModel::recoverSecureStorage,
                     onSaveApiCredentials = viewModel::saveApiCredentials,
                     onSubmitPhone = viewModel::submitPhone,
                     onSubmitCode = viewModel::submitCode,
@@ -137,27 +188,59 @@ private fun AdolfStreamXRoot(viewModel: MainViewModel) {
     }
 
     val currentPlaying = activePlayerItem?.let { current ->
-        items.find { it.messageId == current.messageId } ?: current
+        items.find { it.messageId == current.messageId }
+            ?: downloadTasks.find { it.fileId == current.fileId }?.toStreamItem()
+            ?: current
+    }
+
+    LaunchedEffect(currentPlaying != null) {
+        onPlayerScreenActiveChanged(currentPlaying != null)
     }
 
     if (currentPlaying != null) {
-        Scaffold(
-            containerColor = StreamXColors.VoidBlack,
-            snackbarHost = { SnackbarHost(snackbarHostState) },
-        ) { inner ->
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(inner)
-            ) {
-                PlayerScreen(
-                    item = currentPlaying,
-                    tdlibManager = viewModel.tdlib,
-                    onBack = { activePlayerItem = null },
-                    onStartDownload = viewModel::startDownload,
-                    onPauseDownload = viewModel::pauseDownload,
-                    onExportDownloads = viewModel::exportToDownloads,
-                )
+        val queuePool = remember(items, downloadTasks, selectedTab) {
+            if (selectedTab == 1) {
+                downloadTasks.map { it.toStreamItem() }.filter { it.isPlayableMedia }
+            } else {
+                items.filter { it.isPlayableMedia }
+            }
+        }
+        if (isInPipMode) {
+            PlayerScreen(
+                initialItem = currentPlaying,
+                queueItems = queuePool,
+                downloadTasks = downloadTasks,
+                sessionHost = viewModel.playerSessionHost,
+                isInPipMode = true,
+                onEnterPip = onEnterPip,
+                onBack = { activePlayerItem = null },
+                onStartDownload = viewModel::startDownload,
+                onPauseDownload = viewModel::pauseDownload,
+                onExportDownloads = viewModel::exportToDownloads,
+            )
+        } else {
+            Scaffold(
+                containerColor = StreamXColors.VoidBlack,
+                snackbarHost = { SnackbarHost(snackbarHostState) },
+            ) { inner ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(inner)
+                ) {
+                    PlayerScreen(
+                        initialItem = currentPlaying,
+                        queueItems = queuePool,
+                        downloadTasks = downloadTasks,
+                        sessionHost = viewModel.playerSessionHost,
+                        isInPipMode = false,
+                        onEnterPip = onEnterPip,
+                        onBack = { activePlayerItem = null },
+                        onStartDownload = viewModel::startDownload,
+                        onPauseDownload = viewModel::pauseDownload,
+                        onExportDownloads = viewModel::exportToDownloads,
+                    )
+                }
             }
         }
         return
@@ -209,6 +292,7 @@ private fun AdolfStreamXRoot(viewModel: MainViewModel) {
                     activeChatTitle = activeChatTitle,
                     chatSources = chatSources,
                     items = items,
+                    downloadTasks = downloadTasks,
                     selectedFilter = selectedFilter,
                     searchQuery = searchQuery,
                     isLoading = isLoading,
@@ -229,24 +313,26 @@ private fun AdolfStreamXRoot(viewModel: MainViewModel) {
                     onStartDownload = viewModel::startDownload,
                     onPauseDownload = viewModel::pauseDownload,
                     onExportDownloads = viewModel::exportToDownloads,
-                    onDeleteLocal = viewModel::deleteLocalFile,
+                    onDeleteLocal = viewModel::cancelAndDeleteDownload,
                     onDeleteRemote = viewModel::deleteMessage,
                 )
 
                 1 -> DownloadsScreen(
-                    downloads = downloads,
+                    downloads = downloadTasks,
                     cacheSizeBytes = cacheSizeBytes,
                     onPlayItem = { activePlayerItem = it },
-                    onStartDownload = viewModel::startDownload,
                     onPauseDownload = viewModel::pauseDownload,
-                    onExportDownloads = viewModel::exportToDownloads,
-                    onDeleteLocal = viewModel::deleteLocalFile,
+                    onResumeDownload = viewModel::resumeDownload,
+                    onExportDownloads = viewModel::exportTaskToDownloads,
+                    onCancelAndDelete = viewModel::cancelAndDeleteDownload,
                 )
 
                 2 -> SettingsScreen(
                     userProfile = userProfile,
                     activeChatTitle = activeChatTitle,
                     cacheSizeBytes = cacheSizeBytes,
+                    secureStorageState = secureStorageState,
+                    onRecoverSecureStorage = viewModel::recoverSecureStorage,
                     onRefreshCacheSize = viewModel::refreshCacheSize,
                     onClearCache = viewModel::clearCache,
                     onLogout = viewModel::logout,

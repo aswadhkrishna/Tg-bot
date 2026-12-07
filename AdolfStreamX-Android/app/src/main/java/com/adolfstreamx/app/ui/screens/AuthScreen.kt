@@ -64,12 +64,15 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.adolfstreamx.app.data.AuthPhase
+import com.adolfstreamx.app.data.SecureStorageState
 import com.adolfstreamx.app.ui.theme.StreamXColors
 
 @Composable
 fun AuthScreen(
     authPhase: AuthPhase,
     isOnline: Boolean,
+    secureStorageState: SecureStorageState,
+    onRecoverSecureStorage: () -> Unit,
     onSaveApiCredentials: (String, String) -> Unit,
     onSubmitPhone: (String) -> Unit,
     onSubmitCode: (String) -> Unit,
@@ -162,6 +165,45 @@ fun AuthScreen(
                         style = MaterialTheme.typography.labelSmall,
                         color = StreamXColors.MintGlow,
                     )
+                }
+            }
+
+            if (secureStorageState is SecureStorageState.Error) {
+                Spacer(modifier = Modifier.height(16.dp))
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = StreamXColors.DangerRed.copy(alpha = 0.14f),
+                    border = androidx.compose.foundation.BorderStroke(
+                        1.dp,
+                        StreamXColors.DangerRed.copy(alpha = 0.5f)
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Text(
+                            text = "Encrypted Storage Error",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = StreamXColors.DangerRed,
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = secureStorageState.message,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = StreamXColors.TextPrimary,
+                            textAlign = TextAlign.Center,
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        OutlinedButton(
+                            onClick = onRecoverSecureStorage,
+                            border = androidx.compose.foundation.BorderStroke(1.dp, StreamXColors.NeonEmerald),
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            Text("Reset Secure Storage", color = StreamXColors.NeonEmerald)
+                        }
+                    }
                 }
             }
 

@@ -43,6 +43,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.adolfstreamx.app.data.SecureStorageState
 import com.adolfstreamx.app.data.UserProfile
 import com.adolfstreamx.app.ui.formatBytes
 import com.adolfstreamx.app.ui.theme.StreamXColors
@@ -52,6 +53,8 @@ fun SettingsScreen(
     userProfile: UserProfile?,
     activeChatTitle: String,
     cacheSizeBytes: Long,
+    secureStorageState: SecureStorageState,
+    onRecoverSecureStorage: () -> Unit,
     onRefreshCacheSize: () -> Unit,
     onClearCache: () -> Unit,
     onLogout: () -> Unit,
@@ -151,6 +154,38 @@ fun SettingsScreen(
         }
 
         // Cache Card
+        if (secureStorageState is SecureStorageState.Error) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = StreamXColors.DangerRed.copy(alpha = 0.12f),
+                border = BorderStroke(1.dp, StreamXColors.DangerRed.copy(alpha = 0.5f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "Encrypted Storage Error",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = StreamXColors.DangerRed,
+                    )
+                    Text(
+                        text = secureStorageState.message,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    OutlinedButton(
+                        onClick = onRecoverSecureStorage,
+                        border = BorderStroke(1.dp, StreamXColors.NeonEmerald),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Recover Secure Storage", color = StreamXColors.NeonEmerald)
+                    }
+                }
+            }
+        }
+
         Surface(
             shape = RoundedCornerShape(16.dp),
             color = StreamXColors.CardSurface,

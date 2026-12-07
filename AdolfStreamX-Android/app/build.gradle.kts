@@ -24,6 +24,10 @@ val defaultApiHash = (
         ?: ""
     ).trim()
 
+val escapedDefaultApiHash = defaultApiHash
+    .replace("\\", "\\\\")
+    .replace("\"", "\\\"")
+
 android {
     namespace = "com.adolfstreamx.app"
     compileSdk = 36
@@ -36,7 +40,7 @@ android {
         versionName = "1.0.0"
 
         buildConfigField("int", "DEFAULT_TG_API_ID", defaultApiId.toString())
-        buildConfigField("String", "DEFAULT_TG_API_HASH", "\"$defaultApiHash\"")
+        buildConfigField("String", "DEFAULT_TG_API_HASH", "\"$escapedDefaultApiHash\"")
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
@@ -66,6 +70,10 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+    }
+
+    testOptions {
+        unitTests.isReturnDefaultValues = true
     }
 
     packaging {
@@ -100,9 +108,14 @@ dependencies {
 
     implementation(libs.media3.exoplayer)
     implementation(libs.media3.ui)
+    implementation(libs.media3.session)
+    implementation(libs.androidx.work.runtime.ktx)
 
     implementation(libs.tdlib.core)
     implementation(libs.tdlib.ktx)
 
     implementation(libs.coil.compose)
+
+    testImplementation(libs.junit)
+    testImplementation(libs.kotlinx.coroutines.test)
 }

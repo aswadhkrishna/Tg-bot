@@ -6,12 +6,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
-import com.adolfstreamx.app.tdlib.TdlibManager
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.filter
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeoutOrNull
 import java.io.EOFException
 import java.io.IOException
 import java.io.RandomAccessFile
@@ -19,11 +14,11 @@ import kotlin.math.min
 
 @UnstableApi
 class TdlibDataSource(
-    private val tdlibManager: TdlibManager,
+    private val coordinator: TdlibStreamCoordinator,
 ) : BaseDataSource(/* isNetwork = */ true) {
 
-    class Factory(private val tdlibManager: TdlibManager) : DataSource.Factory {
-        override fun createDataSource(): DataSource = TdlibDataSource(tdlibManager)
+    class Factory(private val coordinator: TdlibStreamCoordinator) : DataSource.Factory {
+        override fun createDataSource(): DataSource = TdlibDataSource(coordinator)
     }
 
     private var dataSpec: DataSpec? = null
@@ -31,10 +26,11 @@ class TdlibDataSource(
     private var totalSize: Long = 0L
     private var currentPosition: Long = 0L
     private var bytesRemaining: Long = 0L
+    private var requestedLength: Long = C.LENGTH_UNSET.toLong()
     private var opened = false
+    private var readerAcquired = false
     private var randomAccessFile: RandomAccessFile? = null
     private var localPath: String? = null
-    private var requestedUntil: Long = 0L
 
     override fun open(dataSpec: DataSpec): Long {
         this.dataSpec = dataSpec
@@ -48,7 +44,7 @@ class TdlibDataSource(
 
         transferInitializing(dataSpec)
 
-        val initialFile = runBlocking { tdlibManager.getFile(fileId) }
+        val initialFile = runBlocking { coordinator.getFileInfo(fileId) }
         if (totalSize <= 0L && initialFile != null) {
             totalSize = maxOf(initialFile.size, initialFile.expectedSize)
         }
@@ -57,12 +53,13 @@ class TdlibDataSource(
         }
 
         currentPosition = dataSpec.position
-        if (currentPosition > totalSize) {
-            throw IOException("Position $currentPosition exceeds size $totalSize")
+        if (currentPosition < 0L || currentPosition > totalSize) {
+            throw IOException("Position $currentPosition out of range 0..$totalSize")
         }
 
-        bytesRemaining = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
-            dataSpec.length
+        requestedLength = dataSpec.length
+        bytesRemaining = if (requestedLength != C.LENGTH_UNSET.toLong()) {
+            min(requestedLength, totalSize - currentPosition)
         } else {
             totalSize - currentPosition
         }
@@ -72,17 +69,27 @@ class TdlibDataSource(
             localPath = initialPath
         }
 
-        // Request initial 4 MB progressive window starting at seek offset.
-        val windowLimit = min(STREAM_WINDOW_BYTES, totalSize - currentPosition)
-        if (windowLimit > 0L) {
-            requestedUntil = currentPosition + windowLimit
-            runBlocking {
-                val updated = tdlibManager.requestStreamChunk(fileId, currentPosition, windowLimit)
-                val updatedPath = updated?.local?.path?.takeIf { it.isNotBlank() }
-                if (updatedPath != null) {
-                    localPath = updatedPath
+        coordinator.acquireReader(fileId)
+        readerAcquired = true
+
+        try {
+            if (bytesRemaining > 0L) {
+                runBlocking {
+                    val updated = coordinator.ensureWindowRequested(
+                        fileId = fileId,
+                        position = currentPosition,
+                        totalSize = totalSize,
+                        requestedLength = bytesRemaining,
+                    )
+                    val updatedPath = updated?.local?.path?.takeIf { it.isNotBlank() }
+                    if (updatedPath != null) {
+                        localPath = updatedPath
+                    }
                 }
             }
+        } catch (t: Throwable) {
+            releaseReaderIfNeeded()
+            throw t
         }
 
         opened = true
@@ -95,87 +102,91 @@ class TdlibDataSource(
         if (bytesRemaining == 0L) return C.RESULT_END_OF_INPUT
 
         val targetRead = min(length.toLong(), bytesRemaining).toInt()
-        val available = waitForAvailableBytes(currentPosition)
+        val available = runBlocking {
+            coordinator.waitForAvailableBytes(
+                fileId = fileId,
+                position = currentPosition,
+                totalSize = totalSize,
+                requestedLength = bytesRemaining,
+            )
+        }
         if (available <= 0L) {
             throw EOFException("Timed out waiting for Telegram media bytes at $currentPosition")
         }
 
-        // Prefetch next 4 MB window before playback catches up to requestedUntil.
-        if (currentPosition + PREFETCH_TRIGGER_BYTES >= requestedUntil && requestedUntil < totalSize) {
-            val nextStart = requestedUntil
-            val nextLimit = min(STREAM_WINDOW_BYTES, totalSize - nextStart)
-            if (nextLimit > 0L) {
-                requestedUntil = nextStart + nextLimit
-                runBlocking {
-                    tdlibManager.requestStreamChunk(fileId, nextStart, nextLimit)
-                }
-            }
-        }
+        // Non-blocking adaptive prefetch when approaching the contiguous downloaded frontier.
+        coordinator.triggerPrefetchIfNeededAsync(
+            fileId = fileId,
+            currentPosition = currentPosition,
+            availableAhead = available,
+            totalSize = totalSize,
+        )
 
         val raf = ensureRandomAccessFile()
         raf.seek(currentPosition)
         val toRead = min(targetRead.toLong(), available).toInt()
         val bytesRead = raf.read(buffer, offset, toRead)
         if (bytesRead <= 0) {
-            return C.RESULT_END_OF_INPUT
+            // File may have been rotated/re-opened or TDLib hasn't flushed yet; refresh handle once.
+            closeRafQuietly()
+            val refreshedRaf = ensureRandomAccessFile()
+            refreshedRaf.seek(currentPosition)
+            val retryRead = refreshedRaf.read(buffer, offset, toRead)
+            if (retryRead <= 0) {
+                return C.RESULT_END_OF_INPUT
+            }
+            currentPosition += retryRead
+            bytesRemaining -= retryRead
+            coordinator.recordBytesRead(fileId, retryRead)
+            bytesTransferred(retryRead)
+            return retryRead
         }
 
         currentPosition += bytesRead
         bytesRemaining -= bytesRead
+        coordinator.recordBytesRead(fileId, bytesRead)
         bytesTransferred(bytesRead)
         return bytesRead
     }
 
-    private fun waitForAvailableBytes(position: Long): Long = runBlocking {
-        val deadline = System.currentTimeMillis() + READ_TIMEOUT_MS
-        while (System.currentTimeMillis() < deadline) {
-            val prefix = tdlibManager.getDownloadedPrefixSize(fileId, position)
-            if (prefix > 0L) {
-                if (localPath == null) {
-                    localPath = tdlibManager.getFile(fileId)?.local?.path?.takeIf { it.isNotBlank() }
-                }
-                if (localPath != null) {
-                    return@runBlocking prefix
-                }
-            }
-
-            // Ensure TDLib has an active download covering this offset.
-            val window = min(STREAM_WINDOW_BYTES, totalSize - position)
-            if (window > 0L && position >= requestedUntil) {
-                requestedUntil = position + window
-                tdlibManager.requestStreamChunk(fileId, position, window)
-            }
-
-            withTimeoutOrNull(600L) {
-                tdlibManager.fileUpdates
-                    .filter { it.id == fileId }
-                    .first()
-            } ?: delay(120L)
-        }
-        0L
-    }
-
     private fun ensureRandomAccessFile(): RandomAccessFile {
+        val currentPath = coordinator.currentLocalPath(fileId) ?: localPath
+        if (currentPath != null && currentPath != localPath) {
+            closeRafQuietly()
+            localPath = currentPath
+        }
         randomAccessFile?.let { return it }
-        val path = localPath
-            ?: runBlocking { tdlibManager.getFile(fileId)?.local?.path?.takeIf { it.isNotBlank() } }
-            ?: throw IOException("Local TDLib file path not yet initialized")
+
+        val path = currentPath
+            ?: runBlocking { coordinator.getFileInfo(fileId)?.local?.path?.takeIf { it.isNotBlank() } }
+            ?: throw IOException("Local TDLib file path not yet initialized for fileId=$fileId")
         localPath = path
         return RandomAccessFile(path, "r").also { randomAccessFile = it }
     }
 
-    override fun getUri(): Uri? = dataSpec?.uri
-
-    override fun close() {
+    private fun closeRafQuietly() {
         try {
             randomAccessFile?.close()
         } catch (_: IOException) {
         } finally {
             randomAccessFile = null
         }
+    }
+
+    private fun releaseReaderIfNeeded() {
+        if (readerAcquired) {
+            readerAcquired = false
+            coordinator.releaseReader(fileId)
+        }
+    }
+
+    override fun getUri(): Uri? = dataSpec?.uri
+
+    override fun close() {
+        closeRafQuietly()
+        releaseReaderIfNeeded()
         if (opened) {
             opened = false
-            tdlibManager.cancelStreamDownloadIfNeeded(fileId)
             transferEnded()
         }
         dataSpec = null
@@ -183,9 +194,6 @@ class TdlibDataSource(
 
     companion object {
         const val SCHEME_TDLIB = "tdlib"
-        private const val STREAM_WINDOW_BYTES = 4L * 1024L * 1024L
-        private const val PREFETCH_TRIGGER_BYTES = 1536L * 1024L
-        private const val READ_TIMEOUT_MS = 30_000L
 
         fun buildUri(fileId: Int, sizeBytes: Long): Uri {
             return Uri.Builder()
