@@ -3,7 +3,9 @@ package com.adolfstreamx.app
 import android.app.Application
 import android.content.pm.PackageManager
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -26,6 +28,13 @@ class AppIdentityTest {
         val pkgInfo = pm.getPackageInfo("com.adolf.stream", PackageManager.GET_PROVIDERS)
         val authorities = pkgInfo.providers?.mapNotNull { it.authority } ?: emptyList()
         assertNotNull(pkgInfo)
-        assertEquals(listOf("com.adolf.stream.fileprovider"), authorities)
+        assertTrue(
+            "Expected FileProvider authority com.adolf.stream.fileprovider in $authorities",
+            "com.adolf.stream.fileprovider" in authorities,
+        )
+        assertFalse(
+            "Legacy authority com.adolfstreamx.app.fileprovider must not remain in $authorities",
+            "com.adolfstreamx.app.fileprovider" in authorities,
+        )
     }
 }

@@ -280,9 +280,14 @@ class TdlibLoopbackHttpServer(
                     if (bytesRead <= 0) break
                 }
 
-                output.write(buffer, 0, bytesRead)
                 totalBytesServedCount.addAndGet(bytesRead.toLong())
-                output.flush()
+                try {
+                    output.write(buffer, 0, bytesRead)
+                    output.flush()
+                } catch (e: IOException) {
+                    totalBytesServedCount.addAndGet(-bytesRead.toLong())
+                    throw e
+                }
 
                 coordinator.recordBytesRead(fileId, bytesRead)
                 pos += bytesRead
