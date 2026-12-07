@@ -35,22 +35,55 @@ internal class FakeStreamBackend(
     override val isNetworkConnected = MutableStateFlow(true)
 
     val requestedRanges = CopyOnWriteArrayList<Pair<Long, Long>>()
-    var prefixQueryCount = 0
-    var cancelCalls = 0
+    @Volatile var prefixQueryCount = 0
+    @Volatile var cancelCalls = 0
     var fullDownloadActive = false
     var nextError: Throwable? = null
 
-    var currentOffset = 0L
-    var currentPrefix = 0L
-    var isActive = false
-    var isCompleted = false
+    private val rangeLock = Any()
+    private val downloadedRanges = mutableListOf<Pair<Long, Long>>()
+
+    @Volatile var currentOffset = 0L
+    @Volatile var currentPrefix = 0L
+    @Volatile var isActive = false
+    @Volatile var isCompleted = false
+
+    private fun recordDownloadedSpanLocked(start: Long, length: Long) {
+        if (length <= 0L) return
+        downloadedRanges.add(start to (start + length))
+        downloadedRanges.sortBy { it.first }
+        val merged = mutableListOf<Pair<Long, Long>>()
+        for (span in downloadedRanges) {
+            if (merged.isEmpty() || span.first > merged.last().second) {
+                merged.add(span)
+            } else {
+                val last = merged.removeAt(merged.lastIndex)
+                merged.add(last.first to maxOf(last.second, span.second))
+            }
+        }
+        downloadedRanges.clear()
+        downloadedRanges.addAll(merged)
+    }
+
+    private fun prefixAtLocked(offset: Long): Long {
+        if (isCompleted) return (totalSize - offset).coerceAtLeast(0L)
+        for ((start, end) in downloadedRanges) {
+            if (offset >= start && offset < end) {
+                return end - offset
+            }
+        }
+        return 0L
+    }
 
     fun emitProgress(offset: Long, prefix: Long, active: Boolean = true, completed: Boolean = false) {
-        currentOffset = offset
-        currentPrefix = prefix
-        isActive = active
-        isCompleted = completed
-        val file = buildFile()
+        val file = synchronized(rangeLock) {
+            recordDownloadedSpanLocked(offset, prefix)
+            currentOffset = offset
+            currentPrefix = prefix
+            isActive = active
+            isCompleted = completed
+            buildFile()
+        }
         fileUpdates.tryEmit(file)
     }
 
@@ -69,15 +102,12 @@ internal class FakeStreamBackend(
         return TdApi.File(777, totalSize, totalSize, local, TdApi.RemoteFile("", "", false, true, 0L))
     }
 
-    override suspend fun getFile(fileId: Int): TdApi.File = buildFile()
+    override suspend fun getFile(fileId: Int): TdApi.File = synchronized(rangeLock) { buildFile() }
 
     override suspend fun getDownloadedPrefixSize(fileId: Int, offset: Long): Long {
-        prefixQueryCount++
-        if (isCompleted) return (totalSize - offset).coerceAtLeast(0L)
-        return if (offset >= currentOffset && offset < currentOffset + currentPrefix) {
-            (currentOffset + currentPrefix) - offset
-        } else {
-            0L
+        return synchronized(rangeLock) {
+            prefixQueryCount++
+            prefixAtLocked(offset)
         }
     }
 
@@ -87,14 +117,20 @@ internal class FakeStreamBackend(
             nextError = null
             return Result.failure(err)
         }
-        currentOffset = offset
-        isActive = true
-        return Result.success(buildFile())
+        val file = synchronized(rangeLock) {
+            currentOffset = offset
+            currentPrefix = prefixAtLocked(offset)
+            isActive = true
+            buildFile()
+        }
+        return Result.success(file)
     }
 
     override fun cancelStreamDownloadIfNeeded(fileId: Int) {
-        cancelCalls++
-        isActive = false
+        synchronized(rangeLock) {
+            cancelCalls++
+            isActive = false
+        }
     }
 
     override fun isFullDownloadActive(fileId: Int): Boolean = fullDownloadActive
