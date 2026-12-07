@@ -147,6 +147,7 @@ private enum class PlayerSheet {
 }
 
 @OptIn(UnstableApi::class)
+@kotlin.OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PlayerScreen(
     initialItem: StreamItem,
@@ -591,7 +592,7 @@ fun PlayerScreen(
 
             // Lock pill when locked
             if (isLocked && !isInPipMode) {
-                AnimatedVisibility(
+                androidx.compose.animation.AnimatedVisibility(
                     visible = controlsVisible,
                     enter = fadeIn(),
                     exit = fadeOut(),
@@ -621,7 +622,7 @@ fun PlayerScreen(
 
             // Full custom VLC-style controls overlay
             if (!isLocked && !isInPipMode && playbackError == null) {
-                AnimatedVisibility(
+                androidx.compose.animation.AnimatedVisibility(
                     visible = controlsVisible,
                     enter = fadeIn(),
                     exit = fadeOut(),
