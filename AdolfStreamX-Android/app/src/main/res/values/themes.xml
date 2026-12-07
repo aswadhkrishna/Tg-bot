@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.AdolfStreamX" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#040705</item>
+        <item name="android:statusBarColor">#040705</item>
+        <item name="android:navigationBarColor">#070D09</item>
+    </style>
+</resources>
