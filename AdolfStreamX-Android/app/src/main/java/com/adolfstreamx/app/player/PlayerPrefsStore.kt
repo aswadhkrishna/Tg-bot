@@ -4,6 +4,17 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.graphics.Color
 
+enum class PlaybackEngine(val label: String) {
+    MEDIA3("Media3"),
+    LIBVLC("LibVLC"),
+}
+
+enum class DecoderPreference(val label: String) {
+    AUTO("Auto (HW + SW Fallback)"),
+    HARDWARE("Hardware"),
+    SOFTWARE("Software (LibVLC)"),
+}
+
 enum class SubtitleBgMode(val label: String, val bgArgb: Int) {
     NONE("None", Color.TRANSPARENT),
     TRANSLUCENT("Translucent", 0x99000000.toInt()),
@@ -71,6 +82,15 @@ class PlayerPrefsStore(context: Context) {
             prefs.edit().putBoolean(KEY_BACKGROUND_AUDIO, value).apply()
         }
 
+    var decoderPreference: DecoderPreference
+        get() {
+            val name = prefs.getString(KEY_DECODER_PREF, DecoderPreference.AUTO.name) ?: DecoderPreference.AUTO.name
+            return runCatching { DecoderPreference.valueOf(name) }.getOrDefault(DecoderPreference.AUTO)
+        }
+        set(value) {
+            prefs.edit().putString(KEY_DECODER_PREF, value.name).apply()
+        }
+
     var subtitleStyle: SubtitleStyleConfig
         get() {
             val sizeLabel = prefs.getString(KEY_SUB_SIZE_LABEL, "Normal") ?: "Normal"
@@ -111,6 +131,7 @@ class PlayerPrefsStore(context: Context) {
         private const val KEY_RESUME_PREFIX = "resume_pos_"
         private const val KEY_ASPECT_MODE = "aspect_mode"
         private const val KEY_BACKGROUND_AUDIO = "background_audio"
+        private const val KEY_DECODER_PREF = "decoder_preference"
         private const val KEY_SUB_SIZE_LABEL = "sub_size_label"
         private const val KEY_SUB_COLOR = "sub_color"
         private const val KEY_SUB_BG = "sub_bg"

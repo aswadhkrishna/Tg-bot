@@ -33,7 +33,7 @@ android {
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "com.adolfstreamx.app"
+        applicationId = "com.adolf.stream"
         minSdk = 26
         targetSdk = 36
         versionCode = 1
@@ -109,6 +109,7 @@ dependencies {
     implementation(libs.media3.exoplayer)
     implementation(libs.media3.ui)
     implementation(libs.media3.session)
+    implementation(libs.libvlc.all)
     implementation(libs.androidx.work.runtime.ktx)
 
     implementation(libs.tdlib.core)

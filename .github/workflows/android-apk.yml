@@ -2,7 +2,7 @@ name: Build Adolf-StreamX Android APK
 
 on:
   push:
-    branches: [ main, 'fix/**' ]
+    branches: [ main, 'fix/**', 'feat/**' ]
     paths:
       - 'AdolfStreamX-Android/**'
       - '.github/workflows/android-apk.yml'
@@ -30,12 +30,25 @@ jobs:
         with:
           gradle-version: '9.9.3'
 
-      - name: Run Unit Tests & Build Debug APK
+      - name: Run Unit Tests & Build Debug/Release APKs
         working-directory: AdolfStreamX-Android
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
-        run: gradle testDebugUnitTest assembleDebug --no-daemon --stacktrace
+        run: gradle testDebugUnitTest assembleDebug assembleRelease --no-daemon --stacktrace
+
+      - name: Verify Debug & Release Application IDs
+        run: |
+          AAPT2=$(find "${ANDROID_SDK_ROOT:-$ANDROID_HOME}/build-tools" -name aapt2 | sort -V | tail -n 1)
+          echo "Using aapt2: $AAPT2"
+          DEBUG_APK=$(ls AdolfStreamX-Android/app/build/outputs/apk/debug/*.apk | head -n 1)
+          RELEASE_APK=$(ls AdolfStreamX-Android/app/build/outputs/apk/release/*.apk | head -n 1)
+          DEBUG_PKG=$($AAPT2 dump badging "$DEBUG_APK" | sed -n "s/.*package: name='\([^']*\)'.*/\1/p")
+          RELEASE_PKG=$($AAPT2 dump badging "$RELEASE_APK" | sed -n "s/.*package: name='\([^']*\)'.*/\1/p")
+          echo "Debug APK ($DEBUG_APK) applicationId: $DEBUG_PKG"
+          echo "Release APK ($RELEASE_APK) applicationId: $RELEASE_PKG"
+          test "$DEBUG_PKG" = "com.adolf.stream"
+          test "$RELEASE_PKG" = "com.adolf.stream"
 
       - name: Upload Test Reports
         if: always()
@@ -44,8 +57,14 @@ jobs:
           name: adolf-streamx-test-reports
           path: AdolfStreamX-Android/app/build/reports/tests/testDebugUnitTest/
 
-      - name: Upload APK
+      - name: Upload Debug APK
         uses: actions/upload-artifact@v4
         with:
           name: adolf-streamx-debug-apk
           path: AdolfStreamX-Android/app/build/outputs/apk/debug/*.apk
+
+      - name: Upload Release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: adolf-streamx-release-apk
+          path: AdolfStreamX-Android/app/build/outputs/apk/release/*.apk

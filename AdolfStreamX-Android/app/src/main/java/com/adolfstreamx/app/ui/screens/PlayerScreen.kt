@@ -22,6 +22,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -124,6 +125,8 @@ import com.adolfstreamx.app.download.DownloadFormatters
 import com.adolfstreamx.app.download.DownloadStatus
 import com.adolfstreamx.app.download.DownloadTask
 import com.adolfstreamx.app.player.AspectRatioMode
+import com.adolfstreamx.app.player.DecoderPreference
+import com.adolfstreamx.app.player.PlaybackEngine
 import com.adolfstreamx.app.player.PlayerSessionHost
 import com.adolfstreamx.app.player.SubtitleBgMode
 import com.adolfstreamx.app.player.SubtitleColorPreset
@@ -131,6 +134,7 @@ import com.adolfstreamx.app.player.SubtitleEdgeMode
 import com.adolfstreamx.app.player.SubtitleStyleConfig
 import com.adolfstreamx.app.player.guessSubtitleMimeType
 import com.adolfstreamx.app.player.toCaptionStyleCompat
+import org.videolan.libvlc.util.VLCVideoLayout
 import com.adolfstreamx.app.ui.formatBytes
 import com.adolfstreamx.app.ui.formatDuration
 import com.adolfstreamx.app.ui.theme.StreamXColors
@@ -169,13 +173,20 @@ fun PlayerScreen(
 
     val currentItem by sessionHost.currentItem.collectAsStateWithLifecycle()
     val queue by sessionHost.queue.collectAsStateWithLifecycle()
+    val activeEngine by sessionHost.activeEngine.collectAsStateWithLifecycle()
+    val decoderPreference by sessionHost.decoderPreference.collectAsStateWithLifecycle()
+    val fallbackReason by sessionHost.fallbackReason.collectAsStateWithLifecycle()
     val isPlaying by sessionHost.isPlaying.collectAsStateWithLifecycle()
     val isBuffering by sessionHost.isBuffering.collectAsStateWithLifecycle()
+    val currentPosMs by sessionHost.currentPositionMs.collectAsStateWithLifecycle()
+    val durationMs by sessionHost.durationMs.collectAsStateWithLifecycle()
+    val bufferedPosMs by sessionHost.bufferedPositionMs.collectAsStateWithLifecycle()
     val playbackError by sessionHost.playbackError.collectAsStateWithLifecycle()
     val tracks by sessionHost.tracks.collectAsStateWithLifecycle()
     val externalSub by sessionHost.externalSubtitle.collectAsStateWithLifecycle()
     val externalAudio by sessionHost.externalAudio.collectAsStateWithLifecycle()
     val subtitleDelayMs by sessionHost.subtitleDelayMs.collectAsStateWithLifecycle()
+    val audioDelayMs by sessionHost.audioDelayMs.collectAsStateWithLifecycle()
     val backgroundAudioEnabled by sessionHost.backgroundAudioEnabled.collectAsStateWithLifecycle()
     val sleepRemainingSec by sessionHost.sleepTimerRemainingSec.collectAsStateWithLifecycle()
     val sleepAtEndOfTrack by sessionHost.sleepAtEndOfTrack.collectAsStateWithLifecycle()
@@ -187,7 +198,9 @@ fun PlayerScreen(
         downloadTasks.find { it.fileId == activeItem.fileId }
     }
 
-    val exoPlayer = remember { sessionHost.getOrCreatePlayer() }
+    val exoPlayer = remember(activeEngine) {
+        if (activeEngine == PlaybackEngine.MEDIA3) sessionHost.getOrCreatePlayer() else null
+    }
 
     LaunchedEffect(initialItem.messageId) {
         sessionHost.onPlayerScreenForegrounded()
@@ -213,11 +226,9 @@ fun PlayerScreen(
     var subtitleStyle by remember { mutableStateOf(sessionHost.prefsStore.subtitleStyle) }
 
     // Seek bar state
-    var currentPosMs by remember { mutableLongStateOf(0L) }
-    var durationMs by remember { mutableLongStateOf(0L) }
-    var bufferedPosMs by remember { mutableLongStateOf(0L) }
     var isScrubbing by remember { mutableStateOf(false) }
     var scrubPositionMs by remember { mutableLongStateOf(0L) }
+    var volumeDragAccumulator by remember { mutableFloatStateOf(0f) }
 
     // Gesture HUD state
     var doubleTapIndicator by remember { mutableStateOf<String?>(null) }
@@ -244,18 +255,6 @@ fun PlayerScreen(
         if (uri != null) {
             val name = resolveDisplayName(context, uri) ?: "External Audio"
             sessionHost.setExternalAudio(uri, name)
-        }
-    }
-
-    // Poll player progress while visible on screen
-    LaunchedEffect(exoPlayer, activeItem.fileId) {
-        while (true) {
-            if (!isScrubbing) {
-                currentPosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
-            }
-            durationMs = exoPlayer.duration.coerceAtLeast(0L)
-            bufferedPosMs = exoPlayer.bufferedPosition.coerceAtLeast(0L)
-            delay(400L)
         }
     }
 
@@ -372,7 +371,7 @@ fun PlayerScreen(
                         "Direct TDLib Stream"
                     }
                     Text(
-                        text = "$modeTag • ${formatBytes(activeItem.sizeBytes)}",
+                        text = "$modeTag • ${activeEngine.label} • ${formatBytes(activeItem.sizeBytes)}",
                         style = MaterialTheme.typography.labelMedium,
                         color = StreamXColors.MintGlow,
                     )
@@ -449,13 +448,10 @@ fun PlayerScreen(
                             if (isLocked) return@detectTapGestures
                             val halfWidth = (playerContainerSize.width / 2f).coerceAtLeast(1f)
                             if (offset.x < halfWidth) {
-                                val nextPos = (exoPlayer.currentPosition - 10_000L).coerceAtLeast(0L)
-                                exoPlayer.seekTo(nextPos)
+                                sessionHost.seekBy(-10_000L)
                                 doubleTapIndicator = "-10s"
                             } else {
-                                val maxDur = exoPlayer.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
-                                val nextPos = (exoPlayer.currentPosition + 10_000L).coerceAtMost(maxDur)
-                                exoPlayer.seekTo(nextPos)
+                                sessionHost.seekBy(10_000L)
                                 doubleTapIndicator = "+10s"
                             }
                             interactionTick++
@@ -483,12 +479,10 @@ fun PlayerScreen(
                             // Right half: Media Volume gesture
                             val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
                             val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-                            val step = when {
-                                deltaFraction > 0.03f -> 1
-                                deltaFraction < -0.03f -> -1
-                                else -> 0
-                            }
+                            volumeDragAccumulator += deltaFraction * maxVol
+                            val step = volumeDragAccumulator.toInt()
                             if (step != 0) {
+                                volumeDragAccumulator -= step
                                 val target = (curVol + step).coerceIn(0, maxVol)
                                 audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
                                 val pct = ((target.toFloat() / maxVol.toFloat()) * 100f).roundToInt()
@@ -509,33 +503,59 @@ fun PlayerScreen(
                 aspectMode.scaleMultiplier
             }
 
-            AndroidView(
-                factory = { ctx ->
-                    (LayoutInflater.from(ctx).inflate(R.layout.streamx_player_view, null) as PlayerView).apply {
-                        useController = false
-                        setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
-                        player = exoPlayer
+            if (activeEngine == PlaybackEngine.MEDIA3 && exoPlayer != null) {
+                AndroidView(
+                    factory = { ctx ->
+                        (LayoutInflater.from(ctx).inflate(R.layout.streamx_player_view, null) as PlayerView).apply {
+                            useController = false
+                            setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
+                            player = exoPlayer
+                        }
+                    },
+                    update = { view ->
+                        if (view.player !== exoPlayer) {
+                            view.player = exoPlayer
+                        }
+                        view.resizeMode = aspectMode.resizeMode
+                        view.subtitleView?.apply {
+                            setStyle(subtitleStyle.toCaptionStyleCompat())
+                            setFractionalTextSize(subtitleStyle.textSizeFraction)
+                            setApplyEmbeddedStyles(false)
+                            setApplyEmbeddedFontSizes(false)
+                        }
+                    },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer(
+                            scaleX = scaleFactor,
+                            scaleY = scaleFactor,
+                        ),
+                )
+            } else {
+                var vlcLayoutRef by remember { mutableStateOf<VLCVideoLayout?>(null) }
+                AndroidView(
+                    factory = { ctx ->
+                        VLCVideoLayout(ctx).also { layout ->
+                            vlcLayoutRef = layout
+                            sessionHost.attachLibVlcView(layout)
+                        }
+                    },
+                    update = { layout ->
+                        sessionHost.attachLibVlcView(layout)
+                    },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer(
+                            scaleX = if (aspectMode == AspectRatioMode.ZOOM) aspectMode.scaleMultiplier else 1f,
+                            scaleY = if (aspectMode == AspectRatioMode.ZOOM) aspectMode.scaleMultiplier else 1f,
+                        ),
+                )
+                DisposableEffect(Unit) {
+                    onDispose {
+                        vlcLayoutRef?.let { sessionHost.detachLibVlcView(it) }
                     }
-                },
-                update = { view ->
-                    if (view.player !== exoPlayer) {
-                        view.player = exoPlayer
-                    }
-                    view.resizeMode = aspectMode.resizeMode
-                    view.subtitleView?.apply {
-                        setStyle(subtitleStyle.toCaptionStyleCompat())
-                        setFractionalTextSize(subtitleStyle.textSizeFraction)
-                        setApplyEmbeddedStyles(false)
-                        setApplyEmbeddedFontSizes(false)
-                    }
-                },
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer(
-                        scaleX = scaleFactor,
-                        scaleY = scaleFactor,
-                    ),
-            )
+                }
+            }
 
             if (isBuffering && playbackError == null && !isInPipMode) {
                 CircularProgressIndicator(
@@ -667,7 +687,7 @@ fun PlayerScreen(
                                         shape = CircleShape,
                                         modifier = Modifier.clickable {
                                             aspectMode = aspectMode.next()
-                                            sessionHost.prefsStore.aspectRatioMode = aspectMode
+                                            sessionHost.setAspectRatioMode(aspectMode)
                                             interactionTick++
                                         },
                                     ) {
@@ -696,7 +716,7 @@ fun PlayerScreen(
                                 if (isFullscreen) {
                                     IconButton(onClick = {
                                         aspectMode = aspectMode.next()
-                                        sessionHost.prefsStore.aspectRatioMode = aspectMode
+                                        sessionHost.setAspectRatioMode(aspectMode)
                                         interactionTick++
                                     }) {
                                         Icon(
@@ -785,8 +805,7 @@ fun PlayerScreen(
                             }
 
                             IconButton(onClick = {
-                                val target = (exoPlayer.currentPosition - 10_000L).coerceAtLeast(0L)
-                                exoPlayer.seekTo(target)
+                                sessionHost.seekBy(-10_000L)
                                 interactionTick++
                             }) {
                                 Icon(
@@ -803,7 +822,7 @@ fun PlayerScreen(
                                 modifier = Modifier.size(54.dp),
                             ) {
                                 IconButton(onClick = {
-                                    if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                                    sessionHost.togglePlayPause()
                                     interactionTick++
                                 }) {
                                     Icon(
@@ -816,9 +835,7 @@ fun PlayerScreen(
                             }
 
                             IconButton(onClick = {
-                                val maxDur = exoPlayer.duration.takeIf { it > 0L } ?: Long.MAX_VALUE
-                                val target = (exoPlayer.currentPosition + 10_000L).coerceAtMost(maxDur)
-                                exoPlayer.seekTo(target)
+                                sessionHost.seekBy(10_000L)
                                 interactionTick++
                             }) {
                                 Icon(
@@ -866,8 +883,7 @@ fun PlayerScreen(
                                 },
                                 onValueChangeFinished = {
                                     if (durationMs > 0L) {
-                                        exoPlayer.seekTo(scrubPositionMs)
-                                        currentPosMs = scrubPositionMs
+                                        sessionHost.seekTo(scrubPositionMs)
                                     }
                                     isScrubbing = false
                                     interactionTick++
@@ -938,7 +954,10 @@ fun PlayerScreen(
                             color = StreamXColors.TextPrimary,
                         )
                         Spacer(modifier = Modifier.height(12.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        ) {
                             Button(
                                 onClick = { sessionHost.retryPlayback() },
                                 colors = ButtonDefaults.buttonColors(
@@ -949,6 +968,14 @@ fun PlayerScreen(
                                 Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text("Retry", fontWeight = FontWeight.Bold)
+                            }
+                            if (activeEngine == PlaybackEngine.MEDIA3 && !err.isNetworkOrStream) {
+                                OutlinedButton(
+                                    onClick = { sessionHost.switchEngine(PlaybackEngine.LIBVLC) },
+                                    border = BorderStroke(1.dp, StreamXColors.NeonEmerald),
+                                ) {
+                                    Text("Try LibVLC", color = StreamXColors.NeonEmerald)
+                                }
                             }
                             OutlinedButton(
                                 onClick = {
@@ -996,7 +1023,7 @@ fun PlayerScreen(
                         label = aspectMode.label,
                         onClick = {
                             aspectMode = aspectMode.next()
-                            sessionHost.prefsStore.aspectRatioMode = aspectMode
+                            sessionHost.setAspectRatioMode(aspectMode)
                         },
                         modifier = Modifier.weight(1f),
                     )
@@ -1071,12 +1098,13 @@ fun PlayerScreen(
                         )
                         Column {
                             Text(
-                                text = "Adaptive TDLib MTProto Stream",
+                                text = "Adaptive TDLib MTProto Stream • ${activeEngine.label}",
                                 style = MaterialTheme.typography.titleMedium,
                                 color = StreamXColors.MintGlow,
                             )
                             Text(
-                                text = "Update-driven streaming with adaptive prefetch — 0 server proxy bandwidth.",
+                                text = fallbackReason
+                                    ?: "Update-driven streaming with adaptive prefetch — 0 server proxy bandwidth.",
                                 style = MaterialTheme.typography.labelMedium,
                             )
                         }
@@ -1314,6 +1342,64 @@ fun PlayerScreen(
                             TextButton(onClick = { sessionHost.setExternalSubtitle(null, null, null) }) {
                                 Text("Clear", color = StreamXColors.DangerRed)
                             }
+                        }
+                    }
+
+                    // Audio Sync / Delay
+                    Text(
+                        text = "Audio Delay: ${String.format(Locale.US, "%+.1fs", audioDelayMs / 1000.0)}",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = StreamXColors.MintGlow,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(-500L to "-0.5s", -100L to "-0.1s", 100L to "+0.1s", 500L to "+0.5s").forEach { (delta, lbl) ->
+                            OutlinedButton(
+                                onClick = { sessionHost.adjustAudioDelayMs(delta) },
+                                border = BorderStroke(1.dp, StreamXColors.EmeraldBorder),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(lbl, color = StreamXColors.TextPrimary)
+                            }
+                        }
+                        TextButton(onClick = { sessionHost.resetAudioDelay() }) {
+                            Text("Reset", color = StreamXColors.NeonEmerald)
+                        }
+                    }
+
+                    // Decoder & Playback Engine
+                    Text("Decoder Preference", style = MaterialTheme.typography.titleMedium, color = StreamXColors.MintGlow)
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    ) {
+                        DecoderPreference.entries.forEach { pref ->
+                            FilterChip(
+                                selected = decoderPreference == pref,
+                                onClick = { sessionHost.setDecoderPreference(pref) },
+                                label = { Text(pref.label) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = StreamXColors.NeonEmerald,
+                                    selectedLabelColor = StreamXColors.VoidBlack,
+                                ),
+                            )
+                        }
+                    }
+
+                    Text("Playback Engine", style = MaterialTheme.typography.titleMedium, color = StreamXColors.MintGlow)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        PlaybackEngine.entries.forEach { eng ->
+                            FilterChip(
+                                selected = activeEngine == eng,
+                                onClick = { sessionHost.switchEngine(eng) },
+                                label = { Text(eng.label) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = StreamXColors.NeonEmerald,
+                                    selectedLabelColor = StreamXColors.VoidBlack,
+                                ),
+                            )
                         }
                     }
 

@@ -172,7 +172,7 @@ class DownloadForegroundService : Service() {
         private const val TAG = "DownloadFgService"
         private const val CHANNEL_ID = "adolf_streamx_downloads"
         private const val NOTIFICATION_ID = 4201
-        private const val ACTION_PAUSE_ALL = "com.adolfstreamx.app.ACTION_PAUSE_ALL_DOWNLOADS"
+        private const val ACTION_PAUSE_ALL = "com.adolf.stream.ACTION_PAUSE_ALL_DOWNLOADS"
 
         fun start(context: Context) {
             val intent = Intent(context, DownloadForegroundService::class.java)
