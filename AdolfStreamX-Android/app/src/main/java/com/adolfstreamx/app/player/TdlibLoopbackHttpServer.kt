@@ -214,6 +214,10 @@ class TdlibLoopbackHttpServer(
             )
         } catch (_: IOException) {
             // Normal when LibVLC aborts/seeks and closes the loopback socket.
+        } catch (_: InterruptedException) {
+            if (running.get()) {
+                Thread.currentThread().interrupt()
+            }
         } finally {
             activeConnectionsCount.decrementAndGet()
         }
@@ -277,10 +281,10 @@ class TdlibLoopbackHttpServer(
                 }
 
                 output.write(buffer, 0, bytesRead)
+                totalBytesServedCount.addAndGet(bytesRead.toLong())
                 output.flush()
 
                 coordinator.recordBytesRead(fileId, bytesRead)
-                totalBytesServedCount.addAndGet(bytesRead.toLong())
                 pos += bytesRead
                 remaining -= bytesRead
             }

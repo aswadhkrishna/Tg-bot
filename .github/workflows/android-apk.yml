@@ -16,28 +16,51 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        timeout-minutes: 5
+        uses: actions/checkout@v4
 
       - name: Set up JDK 21
+        timeout-minutes: 5
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
 
       - name: Setup Gradle
+        timeout-minutes: 5
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '9.9.3'
 
-      - name: Run Unit Tests & Build Debug/Release APKs
+      - name: Run Unit Tests
+        timeout-minutes: 10
         working-directory: AdolfStreamX-Android
         env:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
-        run: gradle testDebugUnitTest assembleDebug assembleRelease --no-daemon --stacktrace
+        run: gradle testDebugUnitTest --no-daemon --stacktrace --console=plain
+
+      - name: Build Debug APK
+        timeout-minutes: 10
+        working-directory: AdolfStreamX-Android
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+        run: gradle assembleDebug --no-daemon --stacktrace --console=plain
+
+      - name: Build Release APK
+        timeout-minutes: 15
+        working-directory: AdolfStreamX-Android
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+        run: gradle assembleRelease --no-daemon --stacktrace --console=plain
 
       - name: Verify Debug & Release Application IDs
+        timeout-minutes: 5
         run: |
           AAPT2=$(find "${ANDROID_SDK_ROOT:-$ANDROID_HOME}/build-tools" -name aapt2 | sort -V | tail -n 1)
           echo "Using aapt2: $AAPT2"
@@ -52,18 +75,21 @@ jobs:
 
       - name: Upload Test Reports
         if: always()
+        timeout-minutes: 5
         uses: actions/upload-artifact@v4
         with:
           name: adolf-streamx-test-reports
           path: AdolfStreamX-Android/app/build/reports/tests/testDebugUnitTest/
 
       - name: Upload Debug APK
+        timeout-minutes: 5
         uses: actions/upload-artifact@v4
         with:
           name: adolf-streamx-debug-apk
           path: AdolfStreamX-Android/app/build/outputs/apk/debug/*.apk
 
       - name: Upload Release APK
+        timeout-minutes: 5
         uses: actions/upload-artifact@v4
         with:
           name: adolf-streamx-release-apk

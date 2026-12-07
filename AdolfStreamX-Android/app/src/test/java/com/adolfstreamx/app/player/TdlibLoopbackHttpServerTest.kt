@@ -22,7 +22,7 @@ import java.net.URL
 @Config(sdk = [34], manifest = Config.NONE)
 class TdlibLoopbackHttpServerTest {
 
-    @Test
+    @Test(timeout = 15_000L)
     fun `loopback bridge serves HEAD and HTTP Range 206 without full-file download`() = runBlocking {
         val totalBytes = 2 * 1024 * 1024
         val payload = ByteArray(totalBytes) { (it * 31 % 251).toByte() }
@@ -32,7 +32,11 @@ class TdlibLoopbackHttpServerTest {
         }
         val backend = FakeStreamBackend(backingFile = tmp, totalSize = tmp.length())
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        val coordinator = TdlibStreamCoordinator(backend = backend, scope = scope)
+        val coordinator = TdlibStreamCoordinator(
+            backend = backend,
+            nanoClock = System::nanoTime,
+            scope = scope,
+        )
         val server = TdlibLoopbackHttpServer(coordinator)
 
         try {
@@ -42,6 +46,8 @@ class TdlibLoopbackHttpServerTest {
             // 1. HEAD request verifies range support & size without downloading
             val headConn = (URL(streamUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = "HEAD"
+                connectTimeout = 5_000
+                readTimeout = 5_000
             }
             assertEquals(200, headConn.responseCode)
             assertEquals("bytes", headConn.getHeaderField("Accept-Ranges"))
@@ -51,7 +57,10 @@ class TdlibLoopbackHttpServerTest {
 
             // 2. Unauthorized token is rejected
             val badUrl = streamUrl.replace("/stream/", "/stream/badtoken_")
-            val badConn = (URL(badUrl).openConnection() as HttpURLConnection)
+            val badConn = (URL(badUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 5_000
+                readTimeout = 5_000
+            }
             assertEquals(403, badConn.responseCode)
             badConn.disconnect()
 
@@ -60,6 +69,8 @@ class TdlibLoopbackHttpServerTest {
             delay(30L)
 
             val rangeConn1 = (URL(streamUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 5_000
+                readTimeout = 5_000
                 setRequestProperty("Range", "bytes=0-65535")
             }
             assertEquals(206, rangeConn1.responseCode)
@@ -69,13 +80,16 @@ class TdlibLoopbackHttpServerTest {
             assertArrayEquals(payload.copyOfRange(0, 65_536), headSlice)
 
             // 4. Seek near tail (e.g. MKV Cues at end of file) without downloading middle 1.5 MB!
+            // Run emitter on Dispatchers.IO so blocking HttpURLConnection.readBytes() does not starve it.
             val tailStart = totalBytes - 16_384
             val tailEnd = totalBytes - 1
-            launch {
+            launch(Dispatchers.IO) {
                 delay(40L)
                 backend.emitProgress(offset = tailStart.toLong(), prefix = 16_384L, active = true)
             }
             val rangeConn2 = (URL(streamUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 5_000
+                readTimeout = 5_000
                 setRequestProperty("Range", "bytes=$tailStart-$tailEnd")
             }
             assertEquals(206, rangeConn2.responseCode)
@@ -87,7 +101,7 @@ class TdlibLoopbackHttpServerTest {
                 "Expected tail seek to request TDLib at tailStart=$tailStart, got ${backend.requestedRanges}",
                 backend.requestedRanges.any { it.first == tailStart.toLong() }
             )
-            assertTrue(server.totalBytesServed == (65_536L + 16_384L))
+            assertEquals(65_536L + 16_384L, server.totalBytesServed)
         } finally {
             server.stop()
             coordinator.shutdown()

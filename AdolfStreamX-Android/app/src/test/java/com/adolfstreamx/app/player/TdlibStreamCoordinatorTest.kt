@@ -292,4 +292,25 @@ class TdlibStreamCoordinatorTest {
         coordinator.shutdown()
         scope.cancel()
     }
+
+    @Test(timeout = 5_000L)
+    fun `waitForAvailableBytes times out promptly when no bytes arrive`() = runBlocking {
+        val backend = FakeStreamBackend(totalSize = 2 * 1024 * 1024)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val coordinator = TdlibStreamCoordinator(backend = backend, scope = scope)
+        coordinator.acquireReader(777)
+
+        val avail = coordinator.waitForAvailableBytes(
+            fileId = 777,
+            position = 0L,
+            totalSize = 2 * 1024 * 1024L,
+            requestedLength = 65_536L,
+            timeoutMs = 150L,
+        )
+        assertEquals(0L, avail)
+
+        coordinator.releaseReader(777)
+        coordinator.shutdown()
+        scope.cancel()
+    }
 }

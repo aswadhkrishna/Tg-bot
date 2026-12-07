@@ -1,6 +1,5 @@
 package com.adolfstreamx.app.player
 
-import android.os.SystemClock
 import io.github.tdlibandroid.ktx.TdException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -46,7 +45,7 @@ data class StreamingMetricsSnapshot(
 
 class TdlibStreamCoordinator(
     private val backend: TdlibStreamBackend,
-    private val nanoClock: () -> Long = { SystemClock.elapsedRealtimeNanos() },
+    private val nanoClock: () -> Long = { System.nanoTime() },
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
 ) {
     private class FileSession {
